@@ -1,0 +1,9 @@
+{
+  "feature_set": "engineered, compact",
+  "depth": 2,
+  "learning_rate": 0.3,
+  "n_estimators": 500,
+  "balanced_weights": true,
+  "threshold": 0.5436604962007918,
+  "seed": 42
+}

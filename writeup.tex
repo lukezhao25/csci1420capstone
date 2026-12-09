@@ -1,0 +1,229 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx,booktabs,amsmath,amssymb,float,xcolor,hyperref}
+\usepackage[compact]{titlesec}
+\graphicspath{{figures/}}
+\setlength{\parskip}{3pt}
+\newcommand{\TODO}[1]{\textcolor{red}{[#1]}}
+
+\title{Predicting Credit Card Default with Boosted Ensembles\\\large CSCI 1420 Capstone, Fall 2026}
+\author{Luke Zhao}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+%====================================================
+\section{Problem Description}
+Credit card issuers must decide whom to lend to, and a missed default is costly. This project studies a binary prediction task: given a client's credit limit, demographics, and six months of repayment history, predict whether the client will default in the following month. The problem is interesting for three reasons. The classes are imbalanced (about 22\% default), so the choice of metric and decision threshold matters. The features are strongly correlated, which separates linear and tree-based models. And the data include sensitive attributes (sex, age, marital status), which raise fairness questions.
+
+%====================================================
+\section{Dataset Description and Preparation}
+\paragraph{Source and structure.} We use the UCI \textit{Default of Credit Card Clients} dataset \cite{yeh2009}, collected from a Taiwanese card issuer in 2005: 30{,}000 clients, 23 integer-valued input features, and a binary target (default next month). The features are the credit limit (\texttt{LIMIT\_BAL}), demographics (\texttt{SEX}, \texttt{EDUCATION}, \texttt{MARRIAGE}, \texttt{AGE}), six monthly repayment statuses (\texttt{PAY\_1}--\texttt{PAY\_6}, with \texttt{PAY\_1} the most recent; the raw file calls it \texttt{PAY\_0}, and we renamed it), six bill amounts (\texttt{BILL\_AMT1}--\texttt{6}), and six payment amounts (\texttt{PAY\_AMT1}--\texttt{6}). About 22\% of clients default (6{,}636 of 30{,}000), so always predicting ``no default'' gives 78\% accuracy; we therefore report ROC-AUC, PR-AUC, precision, recall, and F1 alongside accuracy, and include a majority-class baseline.
+
+\paragraph{Cleaning.} There are no missing values. Thirty-five rows (0.12\%) are exact duplicates, but since the client ID was removed they may be different clients, so we kept them. \texttt{EDUCATION} contains undocumented codes 0, 5, and 6 and \texttt{MARRIAGE} contains 0; we merged these into the existing ``other'' categories (4 and 3) since they are rare. The \texttt{PAY\_*} columns take values $-2$, $-1$, 0 and positive delay counts; we kept them as ordinal integers, since larger values mean longer delay. We did not remove outliers, because extreme balances appear to be genuine clients and tree models are robust to them.
+
+\paragraph{Exploratory findings.} Repayment status is the dominant signal: \texttt{PAY\_1} has the highest correlation with the target (about 0.3), weakening for older months (Figure~\ref{fig:corr}). The credit limit is next (about $-0.15$), and the demographic variables are near zero. The six bill columns are correlated at 0.8--0.95, which destabilizes linear coefficients but matters little for trees, so we regularize the linear model. Monetary variables are right-skewed, which motivates standardizing them for the linear model.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.55\textwidth]{eda_corr.png}
+\caption{Correlation matrix of all features and the target.}
+\label{fig:corr}
+\end{figure}
+
+\paragraph{Splitting and transformations.} We split the data 60/20/20 into training, validation, and test sets, stratified on the target (seed 42), and held out the test set until the final evaluation. For logistic regression we one-hot encoded \texttt{SEX}, \texttt{EDUCATION}, and \texttt{MARRIAGE} (their codes are labels, not quantities) and standardized the numeric variables, because the L2 penalty is sensitive to scale. Scaling parameters were fit on the training set only. Tree models are invariant to monotonic scaling, so AdaBoost used the unscaled features.
+
+%====================================================
+\section{Machine Learning Methodology}
+\label{sec:method}
+We frame the task as binary classification with $y\in\{0,1\}$ (1 = default). Our first approach is a regularized logistic regression, chosen as an interpretable baseline.
+
+\paragraph{Representation.} The model is $p(y{=}1\mid x)=\sigma(w^\top x+b)$, a linear decision boundary in the standardized, one-hot encoded feature space. It is a sensible start because the strongest predictors are monotonically related to risk, it outputs probabilities that allow threshold tuning, and its coefficients are interpretable. Its limitation is that it cannot capture nonlinear effects or interactions.
+
+\paragraph{Loss and regularization.} We minimize the L2-regularized log loss,
+\[
+\min_{w,b}\ \tfrac12\|w\|_2^2 + C\sum_{i=1}^n\big[-y_i\log\hat p_i-(1-y_i)\log(1-\hat p_i)\big],\qquad \hat p_i=\sigma(w^\top x_i+b),
+\]
+the maximum-likelihood loss for a Bernoulli outcome, which is convex and penalizes confident mistakes. We use L2 because the collinear bill columns otherwise get large, unstable coefficients; L2 shrinks them toward each other instead of picking one arbitrarily, as L1 might.
+
+\paragraph{Optimization.} The objective is smooth and convex, so we use L-BFGS (up to 1000 iterations). The only hyperparameter is $C$, chosen from $\{10^{-3},\dots,10^{2}\}$ by stratified 5-fold cross-validation on the training set, scoring ROC-AUC rather than accuracy because of the imbalance; this selected $C=0.1$. Because 0.5 is a poor threshold when only 22\% default, we also report a threshold of 0.257 chosen to maximize F1 on the validation set.
+
+%====================================================
+\section{Evaluation of Initial Approach}
+\label{sec:eval}
+Table~\ref{tab:initial} shows the logistic regression at threshold 0.5 on the training and validation sets (the test set was not used).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+Model (split) & Acc. & ROC-AUC & PR-AUC & Prec. & Recall & F1 \\
+\midrule
+Majority class (val) & 0.779 & 0.500 & 0.221 & 0.000 & 0.000 & 0.000 \\
+Logistic regression (train) & 0.814 & 0.730 & 0.512 & 0.727 & 0.257 & 0.380 \\
+Logistic regression (val) & 0.804 & 0.705 & 0.480 & 0.671 & 0.228 & 0.340 \\
+\bottomrule
+\end{tabular}
+\caption{Initial results at threshold 0.5 ($C=0.1$).}
+\label{tab:initial}
+\end{table}
+
+\paragraph{What worked.} The model learns real signal (validation ROC-AUC 0.705 versus 0.5 for chance; PR-AUC 0.480 versus 0.221). Its coefficients match the exploratory analysis: \texttt{PAY\_1} has the largest coefficient ($+0.66$ per standard deviation) and the credit limit is negative ($-0.09$). The training--validation gap is small and cross-validated ROC-AUC was flat in $C$ for $C\ge0.1$ (about 0.727), so the model is not overfitting and is limited by its linear representation, not by variance.
+
+\paragraph{Problems.} At threshold 0.5 the model is of little practical use: accuracy beats the majority baseline by only 2.5 points and recall is 0.228, so about 77\% of defaulters are missed. Some coefficients are also hard to interpret: \texttt{BILL\_AMT1} is negative ($-0.27$) while \texttt{BILL\_AMT3} is positive ($+0.08$), which we attribute to the strong collinearity among the bill columns.
+
+%====================================================
+\section{Decision and Adaptation}
+\label{sec:adapt}
+
+\subsection{Moving to AdaBoost}
+The baseline results pointed to three conclusions: the limit is representation, not variance; the relationship between repayment history and default is unlikely to be captured by one linear boundary; and the default threshold misses most defaulters. We therefore moved to AdaBoost with decision stumps, which can represent nonlinear effects and interactions, and kept the logistic regression as a reference.
+
+\paragraph{Representation, loss, optimization.} AdaBoost builds an additive model $F(x)=\sum_{m=1}^M\alpha_m h_m(x)$ of weak learners $h_m$ (stumps, i.e.\ depth-1 trees, each thresholding one feature) and predicts $\operatorname{sign}F(x)$. It minimizes the exponential loss $\exp(-yF(x))$, a convex upper bound on the 0--1 loss that is sensitive to noisy labels, which matters for noisy financial data. It is fit by forward stagewise optimization: each round adds the learner and weight that most reduce the loss, which increases the weight of misclassified examples so later learners focus on them. There is no explicit penalty, so regularization comes from limiting the number of rounds $M$, shrinking with the learning rate, and keeping the learners shallow. We used scikit-learn's implementation; all selection and evaluation code is our own.
+
+\subsection{Tuning and the Decision Threshold}
+\label{sec:tuning}
+Untuned AdaBoost (50 stumps) ranks clients considerably better than the linear model: validation ROC-AUC rises from 0.705 to 0.761, about five times the fold-to-fold standard deviation (about 0.01), so it is unlikely to be noise. Its default operating point is still poor (recall 0.304), and with a small training--validation gap it may be under-capacity. We therefore searched depth $\in\{1,2,3\}$ and learning rate $\in\{0.1,0.5,1\}$ with up to 400 rounds using 5-fold CV. The best configuration (depth 3, learning rate 0.1, 400 rounds) reached CV ROC-AUC 0.776, but the top four configurations were within about 0.002, less than the fold standard deviation, so these choices matter little.
+
+Better ranking did not fix the operating point (recall at 0.5 was still 0.332), so we tried two standard remedies. Choosing the threshold that maximizes F1 on out-of-fold training predictions (0.347) raises validation recall to 0.507 and F1 from 0.440 to 0.523. Training with balanced sample weights, which up-weights defaulters in the exponential loss, gives similar precision--recall trade-offs. Neither changes ROC-AUC much, since both move the operating point along roughly the same ROC curve.
+
+\subsection{Feature Engineering and a Wider Search}
+\label{sec:adapt_features}
+Since tuning helped only modestly, we asked whether the information available to the learners was the bottleneck. Shallow trees are axis-aligned and cannot form ratios or aggregates, so we added 13 features computed row by row from existing columns (no statistics are learned, so there is no leakage): credit utilization, average and trend of the bills, a payment-to-bill ratio, average payment, counts of zero-payment, delinquent, and revolving months, the maximum delay, the mean repayment status, and the recent change in delay. Table~\ref{tab:features} compares feature sets on identical folds, so that differences are paired.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Feature set & \# features & CV ROC-AUC & Paired $\Delta$ vs.\ raw \\
+\midrule
+Raw & 23 & $0.7759\pm0.0051$ & --- \\
+Raw, no \texttt{SEX}/\texttt{AGE}/\texttt{MARRIAGE} & 20 & $0.7754\pm0.0055$ & $-0.0005\pm0.0009$ \\
+Engineered & 36 & $0.7829\pm0.0066$ & $+0.0070\pm0.0022$ \\
+Engineered, compact (drops older bills/payments) & 26 & $0.7831\pm0.0086$ & $+0.0072\pm0.0042$ \\
+\bottomrule
+\end{tabular}
+\caption{Five-fold CV ROC-AUC by feature set (mean $\pm$ std over folds; the last column is the paired difference from the raw set). Removing demographics also changes the engineered sets by under 0.001.}
+\label{tab:features}
+\end{table}
+
+The engineered features add about 0.007 AUC, roughly three times the standard deviation of the paired difference, so the gain is consistent but small. Demographic attributes contribute almost nothing (under 0.001 either way). We selected the compact set, the smallest within 0.001 of the best. A wider search on it (depth 1--4, learning rate 0.05--0.3, up to 800 rounds) again found the nine best configurations within 0.0017 AUC; we chose the simplest, depth 2, learning rate 0.3, 500 rounds. Finally, out-of-fold F1 was nearly identical for the unweighted model (0.542, threshold 0.392) and the balanced-weight model (0.544, threshold 0.544); our rule chose the weighted one. Table~\ref{tab:improved} summarizes the development path on the validation set.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+Model (validation) & Acc. & ROC-AUC & PR-AUC & Prec. & Recall & F1 \\
+\midrule
+Logistic regression, thr.\ 0.5 & 0.804 & 0.705 & 0.480 & 0.671 & 0.228 & 0.340 \\
+AdaBoost, 50 stumps, thr.\ 0.5 & 0.813 & 0.761 & 0.510 & 0.669 & 0.304 & 0.418 \\
+AdaBoost tuned, thr.\ 0.5 & 0.813 & 0.773 & 0.534 & 0.654 & 0.332 & 0.440 \\
+AdaBoost tuned, thr.\ 0.347 & 0.795 & 0.773 & 0.534 & 0.540 & 0.507 & 0.523 \\
+Improved, balanced weights, thr.\ 0.544 & 0.785 & 0.774 & 0.531 & 0.514 & 0.535 & 0.524 \\
+\bottomrule
+\end{tabular}
+\caption{Validation results along the development path. ``Improved'' uses the compact engineered features, depth 2, learning rate 0.3, 500 rounds.}
+\label{tab:improved}
+\end{table}
+
+The last step gave almost no gain: CV AUC rose by about 0.008, but validation ROC-AUC moved by only 0.001--0.003, PR-AUC did not improve, and F1 changed by under 0.01, all within sampling noise for about 1{,}330 validation defaulters. The engineered features are deterministic functions of the existing columns, so they help trees express information already present rather than adding new information. We read this as evidence that ROC-AUC on this dataset is capped near 0.78.
+
+%====================================================
+\section{Implementation}
+\label{sec:impl}
+Each script reads \texttt{data/credit\_default.csv}, rebuilds the same stratified split (seed 42), and writes plots to \texttt{figures/} and metrics, parameters, and fitted models to \texttt{results/}. They run in this order: \texttt{eda.ipynb} (data checks and exploratory figures); \texttt{logisticreg.py} (logistic regression, CV for $C$, threshold); \texttt{adaboost.py} (stump baseline and first grid); and \texttt{adaboost\_improve.py} (feature engineering, wider grid, threshold versus class weights, a calibration check, and the one-time test evaluation).
+
+
+The data comes from UCI \cite{yeh2009}, and the learning algorithms and utilities (\texttt{LogisticRegression}, \texttt{AdaBoostClassifier}, \texttt{CalibratedClassifierCV}, \texttt{permutation\_importance}, cross-validation, metrics) are scikit-learn's. Our own work is everything around them: recoding and splitting, preprocessing, the engineered features, the paired-fold searches and selection rules, out-of-fold threshold selection, the final evaluation (bootstrap and subgroup analysis), and all plots and analysis.
+
+%====================================================
+\section{Final Results and Analysis}
+\label{sec:final}
+
+\paragraph{Validation and testing.} All decisions were made without the test set. Hyperparameters, feature sets, class weighting, and the AdaBoost threshold were chosen by cross-validation or out-of-fold predictions on the training set; the validation set was used to compare models and to choose the logistic regression threshold. The test set (6{,}000 clients, about 1{,}330 defaulters) was then evaluated once, for the logistic regression, the tuned AdaBoost on raw features, and the final AdaBoost (26 features, depth 2, learning rate 0.3, 500 rounds, balanced weights, threshold 0.544). We attach 95\% bootstrap confidence intervals (1{,}000 resamples of test clients) to test ROC-AUC, including for paired differences between models.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccccccc}
+\toprule
+ & \multicolumn{3}{c}{ROC-AUC} & & \multicolumn{4}{c}{Test, tuned threshold} \\
+\cmidrule(lr){2-4}\cmidrule(lr){6-9}
+Model & Train & Val & Test [95\% CI] & & Acc. & Prec. & Recall & F1 \\
+\midrule
+Majority class & 0.500 & 0.500 & 0.500 & & 0.779 & 0.000 & 0.000 & 0.000 \\
+Logistic regression (0.257) & 0.730 & 0.705 & 0.727 [0.711, 0.744] & & 0.773 & 0.488 & 0.543 & 0.514 \\
+AdaBoost, raw (0.347) & 0.792 & 0.773 & 0.782 [0.766, 0.796] & & 0.800 & 0.548 & 0.534 & 0.541 \\
+AdaBoost, final (0.544) & 0.793 & 0.774 & 0.787 [0.772, 0.801] & & 0.790 & 0.522 & 0.581 & 0.550 \\
+\bottomrule
+\end{tabular}
+\caption{ROC-AUC on each split and test-set metrics at each model's tuned threshold (in parentheses). Test PR-AUC is 0.516, 0.554, and 0.574 for the three models. Paired test differences in ROC-AUC: final minus raw AdaBoost $+0.005$ (95\% CI $[-0.001,0.011]$); final AdaBoost minus logistic regression $+0.060$ ($[0.048,0.072]$).}
+\label{tab:final}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{final_test_roc_pr.png}
+\caption{ROC (left) and precision--recall (right) curves on the test set. Dots mark each model's tuned operating point.}
+\label{fig:testroc}
+\end{figure}
+
+\paragraph{Results.} AdaBoost beats the logistic regression clearly: the paired test difference in ROC-AUC is 0.060 with an interval far from zero, and the curves in Figure~\ref{fig:testroc} are ordered the same way at nearly every operating point. The final model improves on the tuned raw-feature AdaBoost by only 0.005 ROC-AUC (interval includes zero) and 0.009 F1, so we cannot claim that feature engineering and the wider search helped. At its tuned threshold the final model catches 58\% of defaulters, and 52\% of the clients it flags actually default (48\% of flags are false alarms). Its accuracy (0.790) is only 1.1 points above the majority baseline, which shows why accuracy is a poor summary here: the threshold deliberately trades accuracy for recall. Whether this trade is worthwhile depends on the relative cost of a missed default and a false alarm, which the data do not provide.
+
+\paragraph{Generalization.} Training and test performance are close for every model (final model 0.793 versus 0.787; logistic regression 0.730 versus 0.727), so none overfits, consistent with cross-validation and the shallow learners. Validation scores were 0.01--0.02 lower than test for all three models, which points to a slightly harder validation split rather than anything model-specific, and is within the noise expected with about 1{,}330 defaulters per split. It also shows that model selection did not overfit the validation set: if it had, test scores would have fallen below validation, not risen above it. Figure~\ref{fig:rounds} shows the same pattern across boosting rounds: validation ROC-AUC flattens near the chosen 500 rounds without turning downward, so there is no late-round overfitting.
+
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{adaboost_improve_error_vs_estimators.png}
+\caption{Training and validation ROC-AUC (left) and error at the tuned threshold (right) versus the number of boosting rounds for the final configuration; the dashed line marks the chosen number of rounds.}
+\label{fig:rounds}
+\end{figure}
+
+\paragraph{What drives predictions.} Repayment history dominates. Permutation importance (Figure~\ref{fig:imp}) is led by \texttt{PAY\_1} (0.046), the maximum delay (0.022), and the average bill (0.014). Seven of the ten most important features are engineered, but they are functions of the original columns, consistent with a ceiling set by the data: six months of billing history for one 2005 portfolio leave much of next-month default unexplained.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.5\textwidth]{adaboost_improve_importance.png}
+\caption{Permutation importance (drop in validation ROC-AUC) for the final model's top 15 features; red bars are engineered. Importance is shared among correlated features.}
+\label{fig:imp}
+\end{figure}
+
+\paragraph{Subgroups.} Demographic columns add almost no accuracy, yet the selected feature set still includes them, so Table~\ref{tab:groups} checks the final model across groups at its tuned threshold.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{llccccc}
+\toprule
+Attribute & Group & $n$ & Default rate & Flagged & Recall & False-pos.\ rate \\
+\midrule
+\texttt{SEX} & female & 3628 & 0.208 & 0.230 & 0.585 & 0.137 \\
+ & male & 2372 & 0.241 & 0.271 & 0.575 & 0.174 \\
+\texttt{AGE} & $<$30 & 1926 & 0.219 & 0.274 & 0.622 & 0.177 \\
+ & 30--39 & 2206 & 0.199 & 0.208 & 0.535 & 0.126 \\
+ & 40--49 & 1296 & 0.245 & 0.258 & 0.597 & 0.148 \\
+ & 50+ & 572 & 0.260 & 0.274 & 0.564 & 0.173 \\
+\bottomrule
+\end{tabular}
+\caption{Final model on the test set by group (marital status shows almost no difference between married and single clients).}
+\label{tab:groups}
+\end{table}
+
+Recall is similar for women and men, and the higher flag rate for men follows their higher default rate. But the false-positive rate is higher for men (0.174 versus 0.137, about three standard errors by a rough binomial calculation), and clients under 30 are flagged most often relative to their default rate (0.274 versus 0.219) with the highest false-positive rate (0.177), while those aged 30--39 have the lowest recall (0.535). These are descriptive checks on one test set, but the gaps are large enough to take seriously. Since demographics add no accuracy, removing them is a low-cost first step, though other features may still act as proxies. Finally, AdaBoost scores are not calibrated probabilities: on validation, sigmoid calibration cut the Brier score from 0.154 to 0.138 without changing ROC-AUC, so we use the scores for ranking and thresholding only.
+
+\paragraph{Did we achieve our goal?} The final model ranks clients well above chance and well above a regularized linear model (test ROC-AUC 0.787 versus 0.727), and at a tuned threshold it finds 58\% of defaulters at 52\% precision. It is not accurate in absolute terms, and engineering beyond tuned AdaBoost gave no measurable gain. The process was more informative than the final number: the logistic regression showed that representation was the limit, which led to AdaBoost; the poor default operating point led to threshold tuning and class weights; and the small gains from tuning led us to test whether the features were the bottleneck. What helped most was the nonlinear model (+0.06 test ROC-AUC), choosing a threshold, and reusing identical CV folds, which showed that a 0.007 gain was consistent while other changes were noise. What limited performance was missing information in the data, collinearity, imbalance, and having only about 1{,}330 defaulters per evaluation set, which makes differences of 0.005 AUC unresolvable.
+
+\paragraph{Limitations and next steps.} The results rest on one random split of one dataset from a single issuer and year, so they may not transfer. With more time we would compare other tree ensembles (gradient boosting, random forest) on the same folds; choose the threshold from an explicit cost matrix; drop the demographic columns and re-run the subgroup analysis to look for proxy effects; use repeated cross-validation to reduce the noise that limits small comparisons; and test on a more recent dataset.
+
+%====================================================
+\begin{thebibliography}{9}
+\bibitem{yeh2009} I-C.\ Yeh and C-H.\ Lien. The comparisons of data mining techniques for the predictive accuracy of probability of default of credit card clients. \textit{Expert Systems with Applications}, 36(2):2473--2480, 2009.
+\end{thebibliography}
+
+\end{document}

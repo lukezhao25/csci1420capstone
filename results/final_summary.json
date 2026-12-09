@@ -1,0 +1,13 @@
+{
+  "final_model": "AdaBoost (improved)",
+  "feature_set": "engineered, compact",
+  "n_features": 26,
+  "depth": 2,
+  "learning_rate": 0.3,
+  "n_estimators": 500,
+  "balanced_weights": true,
+  "threshold": 0.5436604962007918,
+  "test_n": 6000,
+  "test_defaulters": 1327,
+  "seed": 42
+}

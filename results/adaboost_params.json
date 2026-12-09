@@ -1,0 +1,7 @@
+{
+  "depth": 3,
+  "learning_rate": 0.1,
+  "n_estimators": 400,
+  "threshold": 0.34659864389342543,
+  "seed": 42
+}

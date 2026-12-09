@@ -1,0 +1,219 @@
+"""
+Logistic regression baseline for UCI Default of Credit Card Clients.
+
+Run from the project folder (the one containing data/credit_default.csv):
+    python logreg_baseline.py
+
+Outputs:
+    figures/logreg_*.png     figures for the report
+    results/logreg_results.csv   metrics table (train / validation; test is NOT touched)
+    results/logreg_model.joblib  fitted model
+"""
+import json
+from pathlib import Path
+
+import joblib
+import matplotlib
+matplotlib.use("Agg")  # save figures without needing a display
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, average_precision_score,
+                             confusion_matrix, f1_score, precision_recall_curve,
+                             precision_score, recall_score, roc_auc_score,
+                             roc_curve)
+from sklearn.model_selection import (GridSearchCV, StratifiedKFold,
+                                     cross_val_predict, train_test_split)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+SEED = 42
+DATA = Path("data/credit_default.csv")
+FIG, RES = Path("figures"), Path("results")
+FIG.mkdir(exist_ok=True); RES.mkdir(exist_ok=True)
+sns.set_theme(style="whitegrid")
+
+
+def save(name):
+    plt.tight_layout()
+    plt.savefig(FIG / f"{name}.png", dpi=200, bbox_inches="tight")
+    plt.close()
+
+
+# ------------------------------------------------------------------ data
+def load_and_split():
+    """Load, clean, and split 60/20/20 (stratified). Reuse this in later scripts
+    so every model sees exactly the same splits."""
+    df = pd.read_csv(DATA)
+    df["EDUCATION"] = df["EDUCATION"].replace({0: 4, 5: 4, 6: 4})  # undocumented -> other
+    df["MARRIAGE"] = df["MARRIAGE"].replace({0: 3})                # undocumented -> other
+    X, y = df.drop(columns="default"), df["default"]
+    X_tr, X_tmp, y_tr, y_tmp = train_test_split(
+        X, y, test_size=0.4, stratify=y, random_state=SEED)
+    X_val, X_te, y_val, y_te = train_test_split(
+        X_tmp, y_tmp, test_size=0.5, stratify=y_tmp, random_state=SEED)
+    return X_tr, X_val, X_te, y_tr, y_val, y_te
+
+
+def evaluate(model, X, y, threshold=0.5, name=""):
+    proba = model.predict_proba(X)[:, 1]
+    pred = (proba >= threshold).astype(int)
+    return {"model": name, "threshold": round(float(threshold), 4),
+            "accuracy": accuracy_score(y, pred),
+            "roc_auc": roc_auc_score(y, proba),
+            "pr_auc": average_precision_score(y, proba),
+            "precision": precision_score(y, pred, zero_division=0),
+            "recall": recall_score(y, pred),
+            "f1": f1_score(y, pred)}
+
+
+def best_f1_threshold(y_true, proba):
+    prec, rec, thr = precision_recall_curve(y_true, proba)
+    f1 = 2 * prec * rec / (prec + rec + 1e-12)
+    return float(thr[np.argmax(f1[:-1])])
+
+
+X_tr, X_val, X_te, y_tr, y_val, y_te = load_and_split()
+print("=" * 70, "\nSPLITS\n" + "=" * 70)
+for n, yy in [("train", y_tr), ("val", y_val), ("test (held out)", y_te)]:
+    print(f"{n:16s} n={len(yy):6d}  default rate={yy.mean():.3f}")
+
+# ------------------------------------------------------------- pipeline
+cat_cols = ["SEX", "EDUCATION", "MARRIAGE"]
+num_cols = [c for c in X_tr.columns if c not in cat_cols]
+
+
+def make_pipeline(C=1.0, class_weight=None):
+    prep = ColumnTransformer([
+        ("cat", OneHotEncoder(drop="first", handle_unknown="ignore"), cat_cols),
+        ("num", StandardScaler(), num_cols)])
+    # L2 is the default penalty; left implicit to work across sklearn versions
+    clf = LogisticRegression(C=C, solver="lbfgs", max_iter=1000,
+                             class_weight=class_weight, random_state=SEED)
+    return Pipeline([("prep", prep), ("clf", clf)])
+
+
+# ------------------------------------------------- 1. majority baseline
+dummy = DummyClassifier(strategy="prior").fit(X_tr, y_tr)
+results = [evaluate(dummy, X_val, y_val, name="majority class (val)")]
+
+# ---------------------------------- 2. tune C with stratified 5-fold CV
+print("\n" + "=" * 70, "\nTUNING C (5-fold CV on train, scoring = ROC-AUC)\n" + "=" * 70)
+cv = StratifiedKFold(5, shuffle=True, random_state=SEED)
+Cs = [1e-3, 1e-2, 1e-1, 1, 10, 100]
+grid = GridSearchCV(make_pipeline(), {"clf__C": Cs}, scoring="roc_auc",
+                    cv=cv, return_train_score=True, n_jobs=-1)
+grid.fit(X_tr, y_tr)
+cvres = pd.DataFrame(grid.cv_results_)[
+    ["param_clf__C", "mean_train_score", "mean_test_score", "std_test_score"]]
+print(cvres.round(4).to_string(index=False))
+# Prefer the smallest C (strongest regularization) within 0.001 AUC of the best:
+# C = 1, 10, 100 are tied, so the simplest model on the plateau is the better choice.
+means = cvres.set_index(cvres["param_clf__C"].astype(float))["mean_test_score"]
+best_C = float(min(c for c in Cs if means[float(c)] >= means.max() - 1e-3))
+print(f"\nBest C = {best_C}  (CV ROC-AUC = {means[best_C]:.4f}; max over grid = {means.max():.4f})")
+
+plt.figure(figsize=(6, 4))
+plt.errorbar(Cs, cvres["mean_test_score"], yerr=cvres["std_test_score"],
+             marker="o", capsize=3, label="CV (validation folds)")
+plt.plot(Cs, cvres["mean_train_score"], marker="s", ls="--", label="CV (training folds)")
+plt.xscale("log"); plt.xlabel("C (inverse regularization strength)")
+plt.ylabel("ROC-AUC"); plt.title("Logistic regression: effect of C")
+plt.legend(); save("logreg_cv_C")
+
+model = make_pipeline(best_C).fit(X_tr, y_tr)  # refit on full training set with chosen C
+
+# -------------- 3. choose decision threshold from OUT-OF-FOLD train preds
+# (so the validation set stays an honest estimate of the tuned model)
+oof = cross_val_predict(make_pipeline(best_C), X_tr, y_tr, cv=cv,
+                        method="predict_proba", n_jobs=-1)[:, 1]
+thr = best_f1_threshold(y_tr, oof)
+print(f"\nF1-optimal threshold (from out-of-fold train predictions): {thr:.3f}")
+
+# --------------------------------------- 4. class-weighted comparison
+bal = make_pipeline(best_C, class_weight="balanced").fit(X_tr, y_tr)
+
+results += [
+    evaluate(model, X_tr, y_tr, 0.5, "logreg @0.5 (train)"),
+    evaluate(model, X_val, y_val, 0.5, "logreg @0.5 (val)"),
+    evaluate(model, X_val, y_val, thr, "logreg tuned thr (val)"),
+    evaluate(bal, X_tr, y_tr, 0.5, "logreg balanced (train)"),
+    evaluate(bal, X_val, y_val, 0.5, "logreg balanced (val)"),
+]
+res = pd.DataFrame(results)
+res.to_csv(RES / "logreg_results.csv", index=False)
+print("\n" + "=" * 70, "\nRESULTS (train / validation)\n" + "=" * 70)
+print(res.round(3).to_string(index=False))
+
+# ------------------------------------------------------------ figures
+p_val = model.predict_proba(X_val)[:, 1]
+p_bal = bal.predict_proba(X_val)[:, 1]
+
+# ROC + PR curves (validation)
+fig, ax = plt.subplots(1, 2, figsize=(11, 4.5))
+for p, lab in [(p_val, "logreg"), (p_bal, "logreg balanced")]:
+    fpr, tpr, _ = roc_curve(y_val, p)
+    ax[0].plot(fpr, tpr, label=f"{lab} (AUC={roc_auc_score(y_val, p):.3f})")
+    pr, rc, _ = precision_recall_curve(y_val, p)
+    ax[1].plot(rc, pr, label=f"{lab} (AP={average_precision_score(y_val, p):.3f})")
+ax[0].plot([0, 1], [0, 1], "k--", lw=1, label="chance")
+ax[0].set(xlabel="False positive rate", ylabel="True positive rate", title="ROC (validation)")
+ax[1].axhline(y_val.mean(), color="k", ls="--", lw=1, label="no-skill")
+ax[1].set(xlabel="Recall", ylabel="Precision", title="Precision-recall (validation)")
+ax[0].legend(); ax[1].legend(); save("logreg_roc_pr")
+
+# Confusion matrices: default vs tuned threshold
+fig, ax = plt.subplots(1, 2, figsize=(10, 4))
+for a, t, title in [(ax[0], 0.5, "threshold = 0.5"), (ax[1], thr, f"threshold = {thr:.2f} (F1-tuned)")]:
+    cm = confusion_matrix(y_val, p_val >= t)
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False, ax=a,
+                xticklabels=["no default", "default"], yticklabels=["no default", "default"])
+    a.set(xlabel="predicted", ylabel="actual", title=f"Logreg, validation, {title}")
+save("logreg_confusion")
+
+# Metrics vs threshold
+ts = np.linspace(0.05, 0.95, 91)
+pt = pd.DataFrame({
+    "precision": [precision_score(y_val, p_val >= t, zero_division=0) for t in ts],
+    "recall": [recall_score(y_val, p_val >= t) for t in ts],
+    "f1": [f1_score(y_val, p_val >= t) for t in ts]}, index=ts)
+ax = pt.plot(figsize=(6, 4))
+ax.axvline(thr, color="gray", ls="--", label="chosen threshold")
+ax.set(xlabel="decision threshold", ylabel="score", title="Logreg: metrics vs threshold (validation)")
+ax.legend(); save("logreg_threshold_sweep")
+
+# Predicted probability distributions by class
+plt.figure(figsize=(6, 4))
+sns.histplot(x=p_val, hue=y_val.map({0: "no default", 1: "default"}),
+             bins=40, stat="density", common_norm=False, element="step")
+plt.axvline(thr, color="gray", ls="--"); plt.xlabel("predicted P(default)")
+plt.title("Predicted probabilities by true class (validation)"); save("logreg_proba_hist")
+
+# Coefficients (on standardized features, so magnitudes are comparable)
+names = model.named_steps["prep"].get_feature_names_out()
+coef = pd.Series(model.named_steps["clf"].coef_[0], index=names)
+top = coef.reindex(coef.abs().sort_values(ascending=False).index).head(15).sort_values()
+plt.figure(figsize=(7, 5.5))
+top.plot(kind="barh", color=["#C44E52" if v > 0 else "#4C72B0" for v in top])
+plt.xlabel("coefficient (log-odds per 1 SD)"); plt.title("Logreg: 15 largest coefficients")
+save("logreg_coefficients")
+print("\n" + "=" * 70, "\nTOP COEFFICIENTS\n" + "=" * 70)
+print(top.sort_values(key=abs, ascending=False).round(3).to_string())
+
+# Calibration
+from sklearn.calibration import calibration_curve
+frac, mean_p = calibration_curve(y_val, p_val, n_bins=10, strategy="quantile")
+plt.figure(figsize=(4.5, 4.5))
+plt.plot(mean_p, frac, marker="o", label="logreg"); plt.plot([0, 1], [0, 1], "k--", label="perfect")
+plt.xlabel("mean predicted probability"); plt.ylabel("observed default rate")
+plt.title("Calibration (validation)"); plt.legend(); save("logreg_calibration")
+
+# ------------------------------------------------------------ save model
+joblib.dump({"model": model, "threshold": thr, "best_C": best_C}, RES / "logreg_model.joblib")
+json.dump({"best_C": best_C, "threshold": thr, "seed": SEED},
+          open(RES / "logreg_params.json", "w"), indent=2)
+print(f"\nSaved figures to {FIG}/ and results to {RES}/")
